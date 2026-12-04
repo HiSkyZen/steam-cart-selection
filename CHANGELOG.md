@@ -1,3 +1,12 @@
+## 1.1.7 — 2026-12-04
+
+- Fixed signed-in Steam carts failing with “logged-in Steam Web API token not found” when the Store login UI remains active but the Store Web API session/token has expired.
+- Added `/pointssummary/ajaxgetasyncconfig` as the primary runtime token recovery source for account carts instead of relying only on SSR bootstrap fields.
+- Added Steam's Store-session renewal flow (`login.steampowered.com/jwt/ajaxrefresh` → `store.steampowered.com/login/settoken`) and retry token acquisition after renewal.
+- Added strict validation of the returned `login_url` and required renewal fields before forwarding authentication data.
+- Kept tokens in memory only; nothing new is persisted to userscript storage.
+- Anonymous guest-cart handling is unchanged.
+
 ## 1.1.6 — 2026-11-13
 
 - Fixed current Steam SSR cart detection using a real captured cart page as the reference structure.

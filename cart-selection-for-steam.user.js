@@ -64,7 +64,7 @@
 // @description:uk  Вибирайте й купуйте лише потрібні товари з кошика Steam, зберігаючи решту.
 // @description:vi  Chọn và mua chỉ những mục bạn muốn trong giỏ hàng Steam, đồng thời giữ nguyên các mục còn lại.
 // @namespace    https://github.com/HiSkyZen/steam-cart-selection
-// @version      1.1.8
+// @version      1.1.9
 // @author       HiSkyZen
 // @license      MIT
 // @match        https://store.steampowered.com/cart*
@@ -92,7 +92,7 @@
   'use strict';
 
   const SCRIPT_NAME = 'Cart Selection for Steam';
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.1.8';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.1.9';
   const RECOVERY_KEY = 'cfs_recovery_v1';
   const LEGACY_RECOVERY_KEY = 'ssc_recovery_v1';
   const LANGUAGE_KEY = 'cfs_language_v1';
@@ -2365,6 +2365,55 @@
     return pbConcat(parts);
   }
 
+  async function renewBrowserApiLoginCookie() {
+    const page = pageWindow();
+    const pageFetch = page?.fetch;
+    if (typeof pageFetch !== 'function') return false;
+
+    try {
+      const refreshResponse = await pageFetch.call(
+        page,
+        'https://login.steampowered.com/jwt/ajaxrefresh',
+        {
+          method: 'POST',
+          credentials: 'include',
+          body: new URLSearchParams({ redir: location.href }),
+        },
+      );
+      if (!refreshResponse.ok) return false;
+
+      const refresh = await refreshResponse.json().catch(() => null);
+      if (!refresh?.success || typeof refresh.login_url !== 'string') return false;
+
+      // Steam itself forwards the string fields returned by ajaxrefresh to
+      // login_url. Restrict the destination to Steam Store settoken before doing so.
+      const target = new URL(refresh.login_url, location.href);
+      if (
+        target.protocol !== 'https:' ||
+        target.hostname !== 'store.steampowered.com' ||
+        target.pathname !== '/login/settoken'
+      ) {
+        log('Rejected unexpected Steam login refresh destination.', target.href);
+        return false;
+      }
+
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(refresh)) {
+        if (typeof value === 'string') params.append(key, value);
+      }
+
+      const setTokenResponse = await pageFetch.call(page, target.href, {
+        method: 'POST',
+        credentials: 'include',
+        body: params,
+      });
+      return setTokenResponse.ok;
+    } catch (error) {
+      log('Steam BrowserAPI login-cookie refresh failed.', error);
+      return false;
+    }
+  }
+
   async function steamBrowserApiRequest(service, method, requestBytes, { constMethod = false } = {}) {
     const page = pageWindow();
     const pageFetch = page?.fetch;
@@ -2393,8 +2442,8 @@
 
     let response = await send();
     if (response.status === 401) {
-      await renewStoreSession();
-      response = await send();
+      const refreshed = await renewBrowserApiLoginCookie();
+      if (refreshed) response = await send();
     }
 
     if (!response.ok) {

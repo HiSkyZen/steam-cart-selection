@@ -37,7 +37,7 @@ English is used as the fallback if an unknown language code is encountered. Arab
 
 ## Safety / privacy
 
-The userscript reads the Steam Store page's existing signed-in Web API token only while making requests to `api.steampowered.com`. The token is never written to userscript storage.
+For signed-in account carts, the userscript prefers Steam's same-origin BrowserAPI (`/um/AccountCart/...`), which uses the existing Steam login session and does not require an exposed Web API token. On surfaces where BrowserAPI is unavailable, the older Web API token path remains as a fallback. Any token obtained by that fallback is kept in memory only and is never written to userscript storage.
 
 When logged out, there is no account token to store. The script uses Steam's anonymous cart identifier from the storefront session only to read the guest cart and construct a separate selected-item checkout cart.
 
@@ -61,7 +61,7 @@ If checkout was interrupted before Steam produced a confirmed receipt, use the c
 
 The current Steam Store cart uses SSR-provided `window.Config`, `window.UserConfig`, `window.WebConfig`, and `window.SSR.loaderData`. Steam serializes route loader payloads as JSON strings: Cart Selection parses those payloads to recover the authoritative `cartID` (`account` or `anonymous`), the signed-in Web API token when present, and Store context. Anonymous carts use the `cartID.gid`/`shoppingCartGID` ShoppingCart flow; the older `#application_config` parser remains as a compatibility fallback.
 
-Signed-in Steam Store sessions can outlive the Store Web API token. If an account cart is detected but no token is available, Cart Selection first reads `/pointssummary/ajaxgetasyncconfig`; if necessary it renews the Store session through Steam's `jwt/ajaxrefresh` → `login/settoken` flow and retries, without storing the token.
+On current Steam client Store pages, account-cart operations use Steam's same-origin Unified Messaging BrowserAPI first. If that transport is unavailable, Cart Selection can still fall back to `/pointssummary/ajaxgetasyncconfig` and Steam's `jwt/ajaxrefresh` → `login/settoken` flow to recover the legacy Web API path.
 
 If Steam changes its internal cart APIs, open an issue and include the visible error message and reproduction steps. Avoid posting HAR files publicly without removing authentication tokens first.
 

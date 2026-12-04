@@ -61,6 +61,8 @@ If checkout was interrupted before Steam produced a confirmed receipt, use the c
 
 The current Steam Store cart uses SSR-provided `window.Config`, `window.UserConfig`, `window.WebConfig`, and `window.SSR.loaderData`. Steam serializes route loader payloads as JSON strings: Cart Selection parses those payloads to recover the authoritative `cartID` (`account` or `anonymous`), the signed-in Web API token when present, and Store context. Anonymous carts use the `cartID.gid`/`shoppingCartGID` ShoppingCart flow; the older `#application_config` parser remains as a compatibility fallback.
 
+Signed-in Steam Store sessions can outlive the Store Web API token. If an account cart is detected but no token is available, Cart Selection first reads `/pointssummary/ajaxgetasyncconfig`; if necessary it renews the Store session through Steam's `jwt/ajaxrefresh` → `login/settoken` flow and retries, without storing the token.
+
 If Steam changes its internal cart APIs, open an issue and include the visible error message and reproduction steps. Avoid posting HAR files publicly without removing authentication tokens first.
 
 ## License

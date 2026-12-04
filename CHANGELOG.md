@@ -1,3 +1,12 @@
+## 1.1.8 — 2026-12-04
+
+- Fixed current Steam client account carts failing solely because no Web API JWT is exposed.
+- Added Steam's current same-origin Unified Messaging BrowserAPI transport (`/um/AccountCart/...`) for signed-in account carts.
+- Added minimal protobuf encoding/decoding for `AccountCart.GetCart`, `RemoveItemFromCart`, and `AddItemsToCart`, including price, flags, gift info, coupons, and line-item IDs needed by selection/recovery.
+- Account-cart loading, parking, and restoration now prefer the Steam login-cookie-backed BrowserAPI; the older `api.steampowered.com` token path is only a fallback.
+- Removed eager token acquisition from cart initialization, so an account cart is no longer rejected before BrowserAPI is attempted.
+- BrowserAPI requests mirror Steam's current behavior by refreshing the Store login cookie once on HTTP 401 and retrying.
+
 ## 1.1.7 — 2026-12-04
 
 - Fixed signed-in Steam carts failing with “logged-in Steam Web API token not found” when the Store login UI remains active but the Store Web API session/token has expired.

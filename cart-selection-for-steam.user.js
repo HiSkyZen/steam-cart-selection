@@ -64,7 +64,7 @@
 // @description:uk  Вибирайте й купуйте лише потрібні товари з кошика Steam, зберігаючи решту.
 // @description:vi  Chọn và mua chỉ những mục bạn muốn trong giỏ hàng Steam, đồng thời giữ nguyên các mục còn lại.
 // @namespace    https://github.com/HiSkyZen/steam-cart-selection
-// @version      1.1.6
+// @version      1.1.7
 // @author       HiSkyZen
 // @license      MIT
 // @match        https://store.steampowered.com/cart*
@@ -80,6 +80,7 @@
 // @grant        GM_openInTab
 // @grant        unsafeWindow
 // @connect      api.steampowered.com
+// @connect      login.steampowered.com
 // @homepageURL   https://github.com/HiSkyZen/steam-cart-selection
 // @supportURL    https://github.com/HiSkyZen/steam-cart-selection/issues
 // @updateURL     https://raw.githubusercontent.com/HiSkyZen/steam-cart-selection/main/cart-selection-for-steam.user.js
@@ -91,7 +92,7 @@
   'use strict';
 
   const SCRIPT_NAME = 'Cart Selection for Steam';
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.1.6';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.1.7';
   const RECOVERY_KEY = 'cfs_recovery_v1';
   const LEGACY_RECOVERY_KEY = 'ssc_recovery_v1';
   const LANGUAGE_KEY = 'cfs_language_v1';
@@ -1487,6 +1488,147 @@
     return window;
   }
 
+  function decodeJwtPayload(token) {
+    try {
+      const part = String(token || '').split('.')[1];
+      if (!part) return null;
+      const normalized = part.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+      return JSON.parse(atob(padded));
+    } catch {
+      return null;
+    }
+  }
+
+  function steamIdFromToken(token) {
+    const sub = decodeJwtPayload(token)?.sub;
+    return typeof sub === 'string' && /^\d+$/.test(sub) ? sub : null;
+  }
+
+  async function pageFetchJson(url, options = {}) {
+    const page = pageWindow();
+    const pageFetch = page?.fetch;
+    if (typeof pageFetch !== 'function') throw new Error('Steam page fetch is unavailable.');
+
+    const response = await pageFetch.call(page, url, {
+      credentials: 'include',
+      cache: 'no-store',
+      ...options,
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${text.slice(0, 240)}`);
+    try { return JSON.parse(text || '{}'); }
+    catch { throw new Error('Steam returned invalid JSON.'); }
+  }
+
+  async function fetchStoreWebAPIToken() {
+    try {
+      const data = await pageFetchJson(
+        'https://store.steampowered.com/pointssummary/ajaxgetasyncconfig',
+        { method: 'GET' },
+      );
+      const token = data?.data?.webapi_token;
+      return typeof token === 'string' && token ? token : null;
+    } catch (error) {
+      log('Could not read Steam Store async config.', error);
+      return null;
+    }
+  }
+
+  let storeSessionRenewal = null;
+
+  async function renewStoreSession() {
+    if (storeSessionRenewal) return storeSessionRenewal;
+
+    storeSessionRenewal = (async () => {
+      const page = pageWindow();
+      const FormDataCtor = page?.FormData || FormData;
+      const refreshForm = new FormDataCtor();
+      refreshForm.append('redir', 'https://store.steampowered.com/');
+
+      let refresh;
+      try {
+        refresh = await pageFetchJson(
+          'https://login.steampowered.com/jwt/ajaxrefresh',
+          {
+            method: 'POST',
+            body: refreshForm,
+          },
+        );
+      } catch (pageError) {
+        // Tampermonkey/Violentmonkey may run page fetches in slightly different
+        // contexts. Fall back to GM_xmlhttpRequest while preserving Steam's
+        // expected Store origin/referer.
+        try {
+          const boundaryData = 'redir=' + encodeURIComponent('https://store.steampowered.com/');
+          const response = await gmRequest({
+            method: 'POST',
+            url: 'https://login.steampowered.com/jwt/ajaxrefresh',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'Origin': 'https://store.steampowered.com',
+              'Referer': 'https://store.steampowered.com/',
+            },
+            data: boundaryData,
+          });
+          refresh = response.json;
+        } catch (gmError) {
+          log('Steam Store session refresh request failed.', pageError, gmError);
+          return false;
+        }
+      }
+
+      const setTokenUrl = 'https://store.steampowered.com/login/settoken';
+      const fields = ['steamID', 'nonce', 'redir', 'auth'];
+      if (
+        !refresh?.success ||
+        refresh.login_url !== setTokenUrl ||
+        !fields.every(key => typeof refresh[key] === 'string' && refresh[key])
+      ) {
+        return false;
+      }
+
+      const tokenForm = new FormDataCtor();
+      for (const key of fields) tokenForm.append(key, refresh[key]);
+
+      try {
+        const result = await pageFetchJson(setTokenUrl, {
+          method: 'POST',
+          body: tokenForm,
+          redirect: 'error',
+        });
+        return result?.result === 1;
+      } catch (error) {
+        log('Steam Store settoken request failed.', error);
+        return false;
+      }
+    })();
+
+    try {
+      return await storeSessionRenewal;
+    } finally {
+      storeSessionRenewal = null;
+    }
+  }
+
+  async function ensureAccountToken(config) {
+    if (!config || config.cartType !== 'account') return config;
+    if (config.token) return config;
+
+    let token = await fetchStoreWebAPIToken();
+    if (!token) {
+      const renewed = await renewStoreSession();
+      if (renewed) token = await fetchStoreWebAPIToken();
+    }
+
+    if (token) {
+      config.token = token;
+      const steamid = steamIdFromToken(token);
+      if (!config.steamid && steamid) config.steamid = steamid;
+    }
+    return config;
+  }
+
   function parseSsrLoaderData(raw) {
     const entries = Array.isArray(raw) ? raw : (raw == null ? [] : [raw]);
     return entries.map(entry => {
@@ -1777,16 +1919,17 @@
     while (Date.now() - start < timeoutMs) {
       last = readConfig();
 
-      // cartID is authoritative on the current SSR cart route. A token/GID or
-      // legacy page config is retained as fallback for older Steam surfaces.
+      // cartID is authoritative on the current SSR cart route.
+      if (last.cartType === 'account') {
+        await ensureAccountToken(last);
+        return last;
+      }
       if (last.cartType || last.token || last.guestCartGid || last._pageConfigPresent) return last;
 
       await sleep(100);
     }
 
-    // Configuration globals are an optimization, not a hard requirement for guest
-    // carts. Return a minimal config so cookie-based anonymous carts can still work.
-    return last || {
+    const fallback = last || {
       token: null,
       steamid: '',
       loggedIn: false,
@@ -1798,6 +1941,9 @@
       embeddedShoppingCart: null,
       _pageConfigPresent: false,
     };
+
+    if (fallback.cartType === 'account') await ensureAccountToken(fallback);
+    return fallback;
   }
 
   function gmRequest({ method = 'GET', url, headers = {}, data = undefined, timeout = 15000 }) {
@@ -2344,6 +2490,9 @@
     }
 
     if (!state.config?.token) state.config = await waitForConfig();
+    if (state.config?.cartType === 'account' && !state.config?.token) {
+      await ensureAccountToken(state.config);
+    }
     if (!state.config?.token) throw makeRecoveryError(t('tokenMissing'), recovery.items);
     if (recovery.source_steamid && state.config.steamid &&
         String(recovery.source_steamid) !== String(state.config.steamid)) {

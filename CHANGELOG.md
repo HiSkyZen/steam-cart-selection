@@ -1,3 +1,8 @@
+## 1.1.9 — 2026-12-04
+
+- Matched Steam's current BrowserAPI 401 recovery behavior: refresh the Store login cookie with `jwt/ajaxrefresh`, forward Steam's returned string fields only to the validated Store `/login/settoken` endpoint, then retry the same `/um/AccountCart/...` request once.
+- This keeps signed-in account-cart operation independent of an exposed Web API JWT in the Steam client.
+
 ## 1.1.8 — 2026-12-04
 
 - Fixed current Steam client account carts failing solely because no Web API JWT is exposed.

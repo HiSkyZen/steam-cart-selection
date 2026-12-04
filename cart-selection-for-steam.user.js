@@ -64,7 +64,7 @@
 // @description:uk  Вибирайте й купуйте лише потрібні товари з кошика Steam, зберігаючи решту.
 // @description:vi  Chọn và mua chỉ những mục bạn muốn trong giỏ hàng Steam, đồng thời giữ nguyên các mục còn lại.
 // @namespace    https://github.com/HiSkyZen/steam-cart-selection
-// @version      1.1.7
+// @version      1.1.8
 // @author       HiSkyZen
 // @license      MIT
 // @match        https://store.steampowered.com/cart*
@@ -92,7 +92,7 @@
   'use strict';
 
   const SCRIPT_NAME = 'Cart Selection for Steam';
-  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.1.7';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) ? GM_info.script.version : '1.1.8';
   const RECOVERY_KEY = 'cfs_recovery_v1';
   const LEGACY_RECOVERY_KEY = 'ssc_recovery_v1';
   const LANGUAGE_KEY = 'cfs_language_v1';
@@ -2051,13 +2051,428 @@
     return state.config.country ? { [key]: state.config.country } : {};
   }
 
-  async function getAccountCart() {
-    const data = await apiGet('IAccountCartService/GetCart/v1/', state.config.token, {
-      ...countryField('user_country'),
-    });
-    const cart = data?.response?.cart;
-    if (!cart) throw new Error('Steam account cart response did not contain a cart.');
+  // Steam's current embedded Store browser exposes authenticated Unified Messaging
+  // services at same-origin /um/<Service>/<Method>/. This is the transport Steam
+  // itself uses in the client and it authenticates with the Steam login cookie,
+  // so it does not require an exposed Web API JWT.
+  function pbConcat(parts) {
+    const arrays = parts.filter(Boolean).map(part =>
+      part instanceof Uint8Array ? part : new Uint8Array(part)
+    );
+    const size = arrays.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(size);
+    let offset = 0;
+    for (const part of arrays) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  function pbVarint(value) {
+    let n = typeof value === 'bigint' ? value : BigInt(value ?? 0);
+    if (n < 0n) n = BigInt.asUintN(64, n);
+    const out = [];
+    do {
+      let byte = Number(n & 0x7fn);
+      n >>= 7n;
+      if (n) byte |= 0x80;
+      out.push(byte);
+    } while (n);
+    return Uint8Array.from(out);
+  }
+
+  function pbKey(field, wire) {
+    return pbVarint(BigInt((field << 3) | wire));
+  }
+
+  function pbVarintField(field, value) {
+    if (value == null) return null;
+    return pbConcat([pbKey(field, 0), pbVarint(value)]);
+  }
+
+  function pbBoolField(field, value) {
+    if (value == null) return null;
+    return pbVarintField(field, value ? 1 : 0);
+  }
+
+  function pbBytesField(field, bytes) {
+    if (!bytes) return null;
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return pbConcat([pbKey(field, 2), pbVarint(data.length), data]);
+  }
+
+  function pbStringField(field, value) {
+    if (value == null || value === '') return null;
+    return pbBytesField(field, new TextEncoder().encode(String(value)));
+  }
+
+  function pbToBase64(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  class PbReader {
+    constructor(bytes) {
+      this.bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+      this.pos = 0;
+      this.textDecoder = new TextDecoder();
+    }
+
+    eof() {
+      return this.pos >= this.bytes.length;
+    }
+
+    varintBigInt() {
+      let result = 0n;
+      let shift = 0n;
+      for (let i = 0; i < 10; i += 1) {
+        if (this.pos >= this.bytes.length) throw new Error('Truncated protobuf varint.');
+        const byte = this.bytes[this.pos++];
+        result |= BigInt(byte & 0x7f) << shift;
+        if (!(byte & 0x80)) return result;
+        shift += 7n;
+      }
+      throw new Error('Invalid protobuf varint.');
+    }
+
+    varintNumber() {
+      return Number(this.varintBigInt());
+    }
+
+    bytesValue() {
+      const length = Number(this.varintBigInt());
+      const end = this.pos + length;
+      if (end > this.bytes.length) throw new Error('Truncated protobuf field.');
+      const value = this.bytes.subarray(this.pos, end);
+      this.pos = end;
+      return value;
+    }
+
+    stringValue() {
+      return this.textDecoder.decode(this.bytesValue());
+    }
+
+    skip(wire) {
+      if (wire === 0) {
+        this.varintBigInt();
+        return;
+      }
+      if (wire === 1) {
+        this.pos += 8;
+        return;
+      }
+      if (wire === 2) {
+        const length = Number(this.varintBigInt());
+        this.pos += length;
+        return;
+      }
+      if (wire === 5) {
+        this.pos += 4;
+        return;
+      }
+      throw new Error(`Unsupported protobuf wire type ${wire}.`);
+    }
+  }
+
+  function decodeCartAmount(bytes) {
+    const r = new PbReader(bytes);
+    const out = {};
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === 1 && wire === 0) out.amount_in_cents = r.varintBigInt().toString();
+      else if (field === 2 && wire === 0) out.currency_code = r.varintNumber();
+      else if (field === 3 && wire === 2) out.formatted_amount = r.stringValue();
+      else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeGiftMessage(bytes) {
+    const r = new PbReader(bytes);
+    const out = {};
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (wire === 2 && field >= 1 && field <= 4) {
+        const value = r.stringValue();
+        if (field === 1) out.gifteename = value;
+        else if (field === 2) out.message = value;
+        else if (field === 3) out.sentiment = value;
+        else out.signature = value;
+      } else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeGiftInfo(bytes) {
+    const r = new PbReader(bytes);
+    const out = {};
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === 1 && wire === 0) out.accountid_giftee = r.varintNumber();
+      else if (field === 2 && wire === 2) out.gift_message = decodeGiftMessage(r.bytesValue());
+      else if (field === 3 && wire === 0) out.time_scheduled_send = r.varintNumber();
+      else if (field === 4 && wire === 2) out.email_giftee = r.stringValue();
+      else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeAccountFlags(bytes) {
+    const r = new PbReader(bytes);
+    const out = { is_gift: false, is_private: false };
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === 1 && wire === 0) out.is_gift = Boolean(r.varintNumber());
+      else if (field === 2 && wire === 0) out.is_private = Boolean(r.varintNumber());
+      else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeValidationDetails(bytes) {
+    const r = new PbReader(bytes);
+    const out = {};
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === 1 && wire === 0) out.validation_failure = r.varintNumber();
+      else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeAccountLineItem(bytes) {
+    const r = new PbReader(bytes);
+    const out = { flags: { is_gift: false, is_private: false } };
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === 1 && wire === 0) out.line_item_id = r.varintBigInt().toString();
+      else if (field === 2 && wire === 0) out.type = r.varintNumber();
+      else if (field === 3 && wire === 0) out.packageid = r.varintNumber();
+      else if (field === 4 && wire === 0) out.bundleid = r.varintNumber();
+      else if (field === 8 && wire === 0) out.is_valid = Boolean(r.varintNumber());
+      else if (field === 9 && wire === 2) out.validation_details = decodeValidationDetails(r.bytesValue());
+      else if (field === 10 && wire === 0) out.time_added = r.varintNumber();
+      else if (field === 11 && wire === 2) out.price_when_added = decodeCartAmount(r.bytesValue());
+      else if (field === 12 && wire === 2) out.gift_info = decodeGiftInfo(r.bytesValue());
+      else if (field === 13 && wire === 2) out.flags = decodeAccountFlags(r.bytesValue());
+      else if (field === 14 && wire === 0) out.gidcoupon_applied = r.varintBigInt().toString();
+      else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeAccountCartContents(bytes) {
+    const r = new PbReader(bytes);
+    const out = { line_items: [] };
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === 1 && wire === 2) out.line_items.push(decodeAccountLineItem(r.bytesValue()));
+      else if (field === 2 && wire === 2) out.subtotal = decodeCartAmount(r.bytesValue());
+      else if (field === 3 && wire === 0) out.is_valid = Boolean(r.varintNumber());
+      else if (field === 4 && wire === 2) out.validation_details = decodeValidationDetails(r.bytesValue());
+      else r.skip(wire);
+    }
+    return out;
+  }
+
+  function decodeAccountCartResponse(bytes, cartField) {
+    const r = new PbReader(bytes);
+    while (!r.eof()) {
+      const key = r.varintNumber();
+      const field = key >> 3;
+      const wire = key & 7;
+      if (field === cartField && wire === 2) return decodeAccountCartContents(r.bytesValue());
+      r.skip(wire);
+    }
+    return null;
+  }
+
+  function encodeCartGiftMessage(message) {
+    if (!message || typeof message !== 'object') return new Uint8Array();
+    return pbConcat([
+      pbStringField(1, message.gifteename),
+      pbStringField(2, message.message),
+      pbStringField(3, message.sentiment),
+      pbStringField(4, message.signature),
+    ]);
+  }
+
+  function encodeCartGiftInfo(info) {
+    if (!info || typeof info !== 'object') return new Uint8Array();
+    const giftMessage = encodeCartGiftMessage(info.gift_message);
+    return pbConcat([
+      pbVarintField(1, info.accountid_giftee),
+      giftMessage.length ? pbBytesField(2, giftMessage) : null,
+      pbVarintField(3, info.time_scheduled_send),
+      pbStringField(4, info.email_giftee),
+    ]);
+  }
+
+  function encodeAccountFlags(flags) {
+    if (!flags || typeof flags !== 'object') return new Uint8Array();
+    return pbConcat([
+      pbBoolField(1, Boolean(flags.is_gift)),
+      pbBoolField(2, Boolean(flags.is_private)),
+    ]);
+  }
+
+  function encodeAccountGetCartRequest() {
+    return pbConcat([
+      pbStringField(1, state.config?.country),
+    ]);
+  }
+
+  function encodeAccountRemoveRequest(item) {
+    return pbConcat([
+      pbVarintField(1, lineItemId(item)),
+      pbStringField(2, state.config?.country),
+    ]);
+  }
+
+  function encodeAccountAddItem(item) {
+    const gift = encodeCartGiftInfo(item.gift_info);
+    const flags = encodeAccountFlags(item.flags);
+    return pbConcat([
+      pbVarintField(1, item.packageid ? Number(item.packageid) : null),
+      pbVarintField(2, item.bundleid ? Number(item.bundleid) : null),
+      gift.length ? pbBytesField(10, gift) : null,
+      flags.length ? pbBytesField(11, flags) : null,
+    ]);
+  }
+
+  function encodeAccountAddRequest(items) {
+    const parts = [pbStringField(1, state.config?.country)];
+    for (const item of items) {
+      const encoded = encodeAccountAddItem(item);
+      parts.push(pbBytesField(2, encoded));
+    }
+    return pbConcat(parts);
+  }
+
+  async function steamBrowserApiRequest(service, method, requestBytes, { constMethod = false } = {}) {
+    const page = pageWindow();
+    const pageFetch = page?.fetch;
+    if (typeof pageFetch !== 'function') throw new Error('Steam page fetch is unavailable.');
+
+    const send = async () => {
+      const base = `/um/${encodeURIComponent(service)}/${encodeURIComponent(method)}/`;
+      const options = {
+        method: constMethod ? 'GET' : 'POST',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/octet-stream' },
+      };
+      let url = base;
+
+      if (constMethod) {
+        const params = new URLSearchParams();
+        params.set('input_protobuf_encoded', pbToBase64(requestBytes || new Uint8Array()));
+        url += `?${params.toString()}`;
+      } else {
+        options.headers['Content-Type'] = 'application/octet-stream';
+        options.body = requestBytes || new Uint8Array();
+      }
+
+      return pageFetch.call(page, url, options);
+    };
+
+    let response = await send();
+    if (response.status === 401) {
+      await renewStoreSession();
+      response = await send();
+    }
+
+    if (!response.ok) {
+      const error = new Error(`Steam BrowserAPI ${service}.${method} failed: HTTP ${response.status}`);
+      error.httpStatus = response.status;
+      throw error;
+    }
+
+    const eresult = Number(response.headers.get('x-eresult') || 1);
+    if (eresult !== 1) {
+      const message = response.headers.get('x-error_message') || `EResult ${eresult}`;
+      const error = new Error(`Steam BrowserAPI ${service}.${method} failed: ${message}`);
+      error.eresult = eresult;
+      throw error;
+    }
+
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async function getAccountCartViaBrowserApi() {
+    const bytes = await steamBrowserApiRequest(
+      'AccountCart',
+      'GetCart',
+      encodeAccountGetCartRequest(),
+      { constMethod: true },
+    );
+    const cart = decodeAccountCartResponse(bytes, 1);
+    if (!cart) throw new Error('Steam BrowserAPI AccountCart.GetCart returned no cart.');
+    state.accountTransport = 'browserapi';
     return cart;
+  }
+
+  async function removeAccountItemViaBrowserApi(item) {
+    await steamBrowserApiRequest(
+      'AccountCart',
+      'RemoveItemFromCart',
+      encodeAccountRemoveRequest(item),
+    );
+    state.accountTransport = 'browserapi';
+    return true;
+  }
+
+  async function addAccountItemsViaBrowserApi(items) {
+    await steamBrowserApiRequest(
+      'AccountCart',
+      'AddItemsToCart',
+      encodeAccountAddRequest(items),
+    );
+    state.accountTransport = 'browserapi';
+    return true;
+  }
+
+  async function getAccountCart() {
+    let browserApiError = null;
+
+    try {
+      return await getAccountCartViaBrowserApi();
+    } catch (error) {
+      browserApiError = error;
+      log('Steam BrowserAPI AccountCart.GetCart unavailable; trying Web API fallback.', error);
+    }
+
+    if (!state.config?.token) await ensureAccountToken(state.config);
+    if (state.config?.token) {
+      const data = await apiGet('IAccountCartService/GetCart/v1/', state.config.token, {
+        ...countryField('user_country'),
+      });
+      const cart = data?.response?.cart;
+      if (!cart) throw new Error('Steam account cart response did not contain a cart.');
+      state.accountTransport = 'webapi';
+      return cart;
+    }
+
+    const detail = browserApiError?.message ? ` BrowserAPI: ${browserApiError.message}` : '';
+    throw new Error(`Steam account cart could not be loaded without an exposed Web API token.${detail}`);
   }
 
 
@@ -2176,8 +2591,7 @@
   }
 
   async function getActiveCart() {
-    if (state.config?.cartType === 'account' || (!isGuestConfig() && state.config?.token)) {
-      if (!state.config?.token) throw new Error(t('tokenMissing'));
+    if (state.config?.cartType === 'account' || (!isGuestConfig() && state.config?.loggedIn)) {
       return getAccountCart();
     }
     return getGuestCart();
@@ -2329,27 +2743,43 @@
   async function removeAccountItem(item) {
     const id = lineItemId(item);
     if (!id) throw new Error('Cart line item has no line_item_id.');
-    return apiPost('IAccountCartService/RemoveItemFromCart/v1/', state.config.token, {
-      line_item_id: id,
-      ...countryField('user_country'),
-    });
+
+    try {
+      return await removeAccountItemViaBrowserApi(item);
+    } catch (browserApiError) {
+      log('Steam BrowserAPI RemoveItemFromCart unavailable; trying Web API fallback.', browserApiError);
+      if (!state.config?.token) await ensureAccountToken(state.config);
+      if (!state.config?.token) throw browserApiError;
+      return apiPost('IAccountCartService/RemoveItemFromCart/v1/', state.config.token, {
+        line_item_id: id,
+        ...countryField('user_country'),
+      });
+    }
   }
 
   async function addAccountItems(items) {
     if (!items.length) return null;
-    return apiPost('IAccountCartService/AddItemsToCart/v1/', state.config.token, {
-      ...countryField('user_country'),
-      items: items.map(item => ({
-        ...(item.packageid ? { packageid: Number(item.packageid) } : {}),
-        ...(item.bundleid ? { bundleid: Number(item.bundleid) } : {}),
-        gift_info: item.gift_info || null,
-        flags: {
-          is_gift: Boolean(item.flags?.is_gift),
-          is_private: Boolean(item.flags?.is_private),
-        },
-      })),
-      navdata: navData(),
-    });
+
+    try {
+      return await addAccountItemsViaBrowserApi(items);
+    } catch (browserApiError) {
+      log('Steam BrowserAPI AddItemsToCart unavailable; trying Web API fallback.', browserApiError);
+      if (!state.config?.token) await ensureAccountToken(state.config);
+      if (!state.config?.token) throw browserApiError;
+      return apiPost('IAccountCartService/AddItemsToCart/v1/', state.config.token, {
+        ...countryField('user_country'),
+        items: items.map(item => ({
+          ...(item.packageid ? { packageid: Number(item.packageid) } : {}),
+          ...(item.bundleid ? { bundleid: Number(item.bundleid) } : {}),
+          gift_info: item.gift_info || null,
+          flags: {
+            is_gift: Boolean(item.flags?.is_gift),
+            is_private: Boolean(item.flags?.is_private),
+          },
+        })),
+        navdata: navData(),
+      });
+    }
   }
 
   async function fetchMetadata(items) {
@@ -2489,11 +2919,8 @@
       throw makeRecoveryError('Recovery transaction changed before restore.', recovery.items);
     }
 
-    if (!state.config?.token) state.config = await waitForConfig();
-    if (state.config?.cartType === 'account' && !state.config?.token) {
-      await ensureAccountToken(state.config);
-    }
-    if (!state.config?.token) throw makeRecoveryError(t('tokenMissing'), recovery.items);
+    if (!state.config) state.config = await waitForConfig();
+    if (!state.config) throw makeRecoveryError('Steam cart session is unavailable.', recovery.items);
     if (recovery.source_steamid && state.config.steamid &&
         String(recovery.source_steamid) !== String(state.config.steamid)) {
       throw makeRecoveryError('Steam account changed. Recovery was not applied to a different account.', recovery.items);

@@ -39,6 +39,8 @@ English is used as the fallback if an unknown language code is encountered. Arab
 
 For signed-in account carts, the userscript prefers Steam's same-origin BrowserAPI (`/um/AccountCart/...`), which uses the existing Steam login session and does not require an exposed Web API token. On surfaces where BrowserAPI is unavailable, the older Web API token path remains as a fallback. Any token obtained by that fallback is kept in memory only and is never written to userscript storage.
 
+BrowserAPI authentication follows Steam's current client behavior: if an authenticated `/um/AccountCart/...` request returns HTTP 401, Cart Selection refreshes the Store login cookie through Steam's `jwt/ajaxrefresh` flow and retries once.
+
 When logged out, there is no account token to store. The script uses Steam's anonymous cart identifier from the storefront session only to read the guest cart and construct a separate selected-item checkout cart.
 
 When account-cart fallback is needed, recovery state is stored in userscript storage with a transaction ID/revision, originating Steam account ID, package/bundle IDs, gift information, and gift/private flags. The Steam Web API token is never persisted. If removal fails part-way through, the script attempts an immediate rollback. Before checkout, the reduced cart is verified; after restoration, the script re-reads the account cart and verifies every restored item and its gift/private flags. Coupon-applied or unknown special-state items are never destructively parked unless they can remain untouched in the selected cart.

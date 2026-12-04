@@ -1919,11 +1919,9 @@
     while (Date.now() - start < timeoutMs) {
       last = readConfig();
 
-      // cartID is authoritative on the current SSR cart route.
-      if (last.cartType === 'account') {
-        await ensureAccountToken(last);
-        return last;
-      }
+      // cartID is authoritative on the current SSR cart route. Account carts no
+      // longer require an exposed JWT here: getAccountCart() prefers Steam's
+      // same-origin BrowserAPI and only falls back to Web API token recovery.
       if (last.cartType || last.token || last.guestCartGid || last._pageConfigPresent) return last;
 
       await sleep(100);
@@ -1942,7 +1940,6 @@
       _pageConfigPresent: false,
     };
 
-    if (fallback.cartType === 'account') await ensureAccountToken(fallback);
     return fallback;
   }
 
